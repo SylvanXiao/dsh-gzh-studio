@@ -28,9 +28,11 @@ if (existsSync(join(root, 'lib', 'index.js'))) {
       fails.push(`命令名不符合宿主约束：${m[1]}`)
   }
   if (!/export const inject\s*=/.test(lib)) fails.push('缺 export const inject 声明行')
-  for (const key of ['commands', 'timer']) {
-    if (!new RegExp(`inject\\s*=\\s*\\[[^\\]]*['"]${key}['"]`).test(lib)) fails.push(`inject 缺 ${key}`)
-  }
+  if (!/inject\s*=\s*\[[^\]]*['"]commands['"]/.test(lib)) fails.push('inject 缺 commands')
+  // timer 属于 management-required 服务，某些桌面 profile 未启用；必须可选获取并降级原生定时器，
+  // 否则整插件停在 PENDING（2026-12-30 实测）。
+  if (!/scheduleTimeout\s*\(/.test(lib) || !/scheduleInterval\s*\(/.test(lib))
+    fails.push('缺 timer 可选降级定时器 scheduleTimeout / scheduleInterval')
   // llm 只能可选获取：一旦写进 inject，桌面端服务未就绪时整插件停在 PENDING，
   // apply 不执行 → 命令注册不上、定时扫描也不跑（2026-11-08 实测踩过）。
   if (/inject\s*=\s*\[[^\]]*['"](llm|sessions|agents)['"]/.test(lib))
@@ -91,21 +93,41 @@ if (existsSync(buildPy)) {
 }
 
 // 内容层两项必须已经是真检查，不许退回 manual_flag / cross_article 空转。
-const rulesMd = join(root, '..', 'rules', 'rules.md')
+// 业务内核（rules/、data/）按设计不属于本开源仓：有则校验，无则 SKIP（不阻塞纯插件形态门禁）。
+const skips = []
+const rulesMd = process.env.GZH_KERNEL_HOME
+  ? join(process.env.GZH_KERNEL_HOME, 'rules', 'rules.md')
+  : join(root, '..', 'rules', 'rules.md')
 if (existsSync(rulesMd)) {
   const rr = readFileSync(rulesMd, 'utf8')
   if (!/check:\s*source_anchor/.test(rr)) fails.push('rules.md 的 source-required 不是真检查')
   if (!/check:\s*corpus_similarity/.test(rr)) fails.push('rules.md 的 ending-echo 不是真检查')
-  if (!existsSync(join(root, '..', 'data', 'published', 'endings.md')))
+  const endings = process.env.GZH_KERNEL_HOME
+    ? join(process.env.GZH_KERNEL_HOME, 'data', 'published', 'endings.md')
+    : join(root, '..', 'data', 'published', 'endings.md')
+  if (!existsSync(endings))
     fails.push('缺结尾金句语料 data/published/endings.md（ending-echo 会标未生效）')
 } else {
-  fails.push('缺 rules/rules.md')
+  skips.push('业务内核 rules/rules.md 不在本仓（设置 GZH_KERNEL_HOME 可启用该项检查）')
 }
 if (!existsSync(join(root, 'scripts', 'qa-gate.mjs')))
   fails.push('缺读者四问门禁回归 scripts/qa-gate.mjs')
+
+// 商用交付硬约束：任何脚本不得写死作者本机绝对路径（换机器即 ENOENT）。
+for (const f of ['acceptance.mjs', 'mock-host.mjs', 'qa-build.mjs', 'qa-delivery.mjs',
+                 'qa-gate.mjs', 'qa-inject.mjs', 'qa-progress.mjs']) {
+  const p = join(root, 'scripts', f)
+  if (!existsSync(p)) continue
+  const s = readFileSync(p, 'utf8')
+  if (/[A-Za-z]:[/\\]Users[/\\](Administrator|a)([/\\]|$)/.test(s))
+    fails.push(`${f} 含硬编码用户目录（C:/Users/...），必须改为环境变量或相对路径`)
+  if (/[A-Za-z]:[/\\]BaiduSyncdisk[/\\]/.test(s))
+    fails.push(`${f} 含硬编码 D:/BaiduSyncdisk 路径，必须改为环境变量或相对路径`)
+}
 
 if (fails.length) {
   console.error('[gates] FAIL:\n  ' + fails.join('\n  '))
   process.exit(1)
 }
+if (skips.length) console.log('[gates] SKIP:\n  ' + skips.join('\n  '))
 console.log('[gates] PASS: pure 形态合同检查通过')

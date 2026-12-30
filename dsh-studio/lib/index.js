@@ -33,32 +33,51 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { readFile, writeFile, mkdir, readdir, stat, rename, open, unlink } from 'node:fs/promises'
-import { mkdirSync, writeFileSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { mkdirSync, writeFileSync, existsSync } from 'node:fs'
+import { join, dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const run = promisify(execFile)
 const CommandDefinitionId = s => s
 
-const HOME = process.env.GZH_AGENT_HOME || './gzh-agent'
-const STUDIO = process.env.GZH_STUDIO_HOME || './studio'
+// 与 gzh-console 一致：环境变量 → 存在性探测 → 相对回退。
+// 桌面端启动宿主时工作目录常为 DSH 安装目录，若只靠 './studio' 会找不到 config.json，
+// 导致定时扫描与 gzh.scan 服务永远报「配置读取失败」。
+function resolveHome(envKey, candidates) {
+  if (process.env[envKey]) return resolve(process.env[envKey])
+  const found = candidates.find(p => p && existsSync(p))
+  return found ? resolve(found) : resolve(candidates[candidates.length - 1] || '.')
+}
+const HOME = resolveHome('GZH_AGENT_HOME', [
+  'D:/BaiduSyncdisk/project/gzh-agent',
+  'C:/Users/a/WorkBuddy/自媒体内容/内容生产',
+  './gzh-agent',
+])
+const STUDIO = resolveHome('GZH_STUDIO_HOME', [
+  'C:/Users/a/WorkBuddy/自媒体内容/内容生产',
+  'C:/Users/Administrator/WorkBuddy/自媒体内容/内容生产',
+  './studio',
+])
 let PYTHON = process.env.GZH_PYTHON || 'python'
-let pythonChecked = false
 
 // config.paths.python 是配置好的解释器；显式 GZH_PYTHON 优先，但只在该解释器确实可用时采用。
 // 桌面端 Electron 启动的进程 PATH 常与终端不同，这里逐个探活再回退，避免整条链路静默失效。
+// 只在成功选定解释器后缓存；失败不锁死，后续 loadCfg 带着正确 cfg 还能重试（改配置即生效）。
+let pythonReady = false
 async function ensurePython(ctx, cfg) {
-  if (pythonChecked) return
-  pythonChecked = true
-  const tries = [PYTHON, cfg?.paths?.python, 'python'].filter((v, i, a) => v && a.indexOf(v) === i)
+  if (pythonReady) return true
+  const envPython = process.env.GZH_PYTHON
+  const tries = [envPython, cfg?.paths?.python, PYTHON, 'python'].filter((v, i, a) => v && a.indexOf(v) === i)
   for (const candidate of tries) {
     try {
       await run(candidate, ['--version'], { encoding: 'utf8', windowsHide: true, timeout: 8_000 })
       PYTHON = candidate
-      return
+      pythonReady = true
+      return true
     } catch { /* 试下一个 */ }
   }
   ctx.logger.error('[gzh-studio] 没有可用的 Python 解释器：选题查重与 HTML 构建会失败')
+  return false
 }
 const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
 const STATE = join(STUDIO, 'state')
@@ -78,7 +97,11 @@ const READER_QUESTIONS = [
   '这个插件我能不能用？门槛、依赖、什么人用不上，写清楚。',
   '如何使用？从装好到出稿，给能照做的步骤顺序。',
 ]
-const NEGATIVE_ANSWER = /^(否|不|没有|没|不确定|不知道|不行|待定|未写|没写|说不清)[。.!！]?$/
+// 门禁是发布前最后一道人工确认：拦下「不确定 / 整句否定 / 明确承认未完成」的回答。
+// 只做无锚点子串匹配会误杀第 1、3 问要求的诚实边界说明（「没有做自动发布，成稿由人工放行」
+// 「还没装 Python 的机器用不了」「不支持 macOS」）。因此：不确定性 anywhere 拦截；
+// 否定词必须出现在整句开头或结尾（含「没有，还没做」这种口语整句否定）。
+const NEGATIVE_ANSWER = /(不确定|不知道|不清楚|说不清|没底|待定|暂缺|缺失|待补|^没有[，,。！!.\s]*(?:还没|没做|未做|做不到|无法|不)|^(?:没有|还没|尚未|没做|没写|没测|没跑|没数据|没有数据|无数据|做不到|无法|未做|未写|未实现|未提供|不|否|不行|不可行)[，,。！!.\s]*$|(?:没数据|没有数据|无数据|做不到|没做|没写|未写|未做|未实现|未提供)[，,。！!.\s]*$)/
 const gateEnabled = cfg => cfg?.reader_gate?.enabled !== false
 // config.json 里的 reader_gate.questions 是唯一可改口径；缺省或不成 4 条时回退到内置四问。
 const gateQuestions = cfg => {
@@ -90,7 +113,29 @@ const gateLabel = s => ({ approved: '已人工放行', needs_revision: '有否�
 
 export const name = 'gzh-studio'
 // 只声明一定就绪的两个服务。llm 用 ctx.get('llm') 按需取，避免整个插件因 llm 未就绪而 PENDING。
-export const inject = ['commands', 'timer']
+// 只注入 commands：timer 作为可选服务使用（ctx.get('timer')），缺失时降级到 Node 原生定时器，
+// 避免宿主 timer 服务暂未就绪时整个插件停在 PENDING、命令与定时扫描全失效。
+export const inject = ['commands']
+
+function scheduleTimeout(ctx, fn, ms) {
+  const timer = ctx.get('timer')
+  if (timer?.setTimeout) {
+    const h = timer.setTimeout(fn, ms)
+    return () => { if (typeof h === 'function') h(); else clearTimeout(h) }
+  }
+  const h = setTimeout(fn, ms)
+  return () => clearTimeout(h)
+}
+
+function scheduleInterval(ctx, fn, ms) {
+  const timer = ctx.get('timer')
+  if (timer?.setInterval) {
+    const h = timer.setInterval(fn, ms)
+    return () => { if (typeof h === 'function') h(); else clearInterval(h) }
+  }
+  const h = setInterval(fn, ms)
+  return () => clearInterval(h)
+}
 
 const ok = text => ({ kind: 'success', text })
 const err = text => ({ kind: 'error', text })
@@ -100,9 +145,102 @@ const localDay = (d = new Date()) =>
 const STALE_MS = 30 * 60_000   // 超过 30 分钟没推进的生产任务视为上次宿主退出时中断
 const LOCK = join(STATE, 'pipeline.lock')
 
+const CFG_ERRORS = []
+const obj = v => v && typeof v === 'object' && !Array.isArray(v)
+function validateCfg(cfg) {
+  const bad = []
+  const need = (cond, label) => { if (!cond) bad.push(label) }
+  const pos = v => Number.isFinite(Number(v)) && Number(v) > 0
+  need(obj(cfg), '配置顶层必须是对象')
+  if (!obj(cfg)) return bad
+  need(obj(cfg.paths), 'paths 必须是对象')
+  need(typeof cfg.paths?.workspace === 'string' && cfg.paths.workspace.trim(), 'paths.workspace 必须是非空字符串')
+  need(typeof cfg.paths?.edge === 'string' && cfg.paths.edge.trim(), 'paths.edge 必须是非空字符串')
+  need(obj(cfg.topic_scope), 'topic_scope 必须是对象')
+  need(Array.isArray(cfg.topic_scope?.sources), 'topic_scope.sources 必须是数组（每项含 name/type）')
+  need(Array.isArray(cfg.topic_scope?.focus), 'topic_scope.focus 必须是字符串数组')
+  need(Array.isArray(cfg.topic_scope?.exclude), 'topic_scope.exclude 必须是字符串数组')
+  need(obj(cfg.content_spec), 'content_spec 必须是对象')
+  need(obj(cfg.content_spec?.structure), 'content_spec.structure 必须是对象')
+  need(Array.isArray(cfg.content_spec?.structure?.word_count), 'content_spec.structure.word_count 必须是数组')
+  need(pos(cfg.content_spec?.deai?.dash_max), 'content_spec.deai.dash_max 必须是正数')
+  need(pos(cfg.content_spec?.images?.min_figs), 'content_spec.images.min_figs 必须是正数')
+  if (Array.isArray(cfg.topic_scope?.sources))
+    cfg.topic_scope.sources.forEach((s, i) => {
+      need(obj(s) && typeof s.name === 'string' && typeof s.type === 'string',
+        `topic_scope.sources[${i}] 必须含 name 与 type`)
+      if (obj(s) && s.enabled !== undefined)
+        need(typeof s.enabled === 'boolean', `topic_scope.sources[${i}].enabled 必须是布尔值`)
+    })
+  if (cfg.topic_scope?.collection !== undefined) {
+    need(obj(cfg.topic_scope.collection), 'topic_scope.collection 必须是对象')
+    if (obj(cfg.topic_scope.collection)) {
+      for (const k of ['enabled_industries', 'include_keywords', 'exclude_keywords']) {
+        const v = cfg.topic_scope.collection[k]
+        need(Array.isArray(v) && v.every(x => typeof x === 'string'),
+          `topic_scope.collection.${k} 必须是字符串数组`)
+      }
+    }
+  }
+  return bad
+}
+function configErrorMessage(file, bad) {
+  return '配置校验失败（' + file + '）：\n  - ' + bad.join('\n  - ') +
+    '\n请对照 examples/config.example.json 补齐字段后保存，无需重启。'
+}
+// 兼容旧版 config.json：只补默认值，不覆盖用户已填写的字段。
+// 旧示例里 sources 是字符串数组，且缺 focus / structure.word_count / deai.dash_max / images.min_figs；
+// 若直接强校验会让老用户升级后全部失效（2026-12-30 只读审查 blocker）。
+function normalizeCfg(cfg) {
+  if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) return cfg
+  cfg.paths = cfg.paths && typeof cfg.paths === 'object' ? cfg.paths : {}
+  cfg.topic_scope = cfg.topic_scope && typeof cfg.topic_scope === 'object' ? cfg.topic_scope : {}
+  cfg.content_spec = cfg.content_spec && typeof cfg.content_spec === 'object' ? cfg.content_spec : {}
+  if (!Array.isArray(cfg.topic_scope.focus))
+    cfg.topic_scope.focus = ['AI 工具与效率', 'AI 产品与实践']
+  // scopePrompt 与状态展示均会执行 topic_scope.exclude.join，旧版配置缺该键时补空数组避免 TypeError。
+  if (!Array.isArray(cfg.topic_scope.exclude)) cfg.topic_scope.exclude = []
+  if (!Array.isArray(cfg.topic_scope.sources))
+    cfg.topic_scope.sources = typeof cfg.topic_scope.sources === 'string' ? [cfg.topic_scope.sources] : []
+  cfg.topic_scope.sources = cfg.topic_scope.sources.map(s =>
+      typeof s === 'string'
+        ? /^https?:\/\//.test(s)
+          ? { name: s, type: 'rss', url: s, limit: 20 }
+          : { name: s, type: 'file', path: resolve(STUDIO, s) }
+        : s)
+  // 可选行业/关键词采集配置：旧版 config.json 缺 collection 时默认全选 categories。
+  // 用户显式填写的 enabled_industries（含空数组 = 不采集任何行业）不被覆盖。
+  cfg.topic_scope.collection = obj(cfg.topic_scope.collection) ? cfg.topic_scope.collection : {}
+  const col = cfg.topic_scope.collection
+  if (!Array.isArray(col.enabled_industries))
+    col.enabled_industries = Array.isArray(cfg.topic_scope.categories) ? [...cfg.topic_scope.categories] : []
+  if (!Array.isArray(col.include_keywords)) col.include_keywords = []
+  if (!Array.isArray(col.exclude_keywords)) col.exclude_keywords = []
+  cfg.content_spec.structure = cfg.content_spec.structure && typeof cfg.content_spec.structure === 'object'
+    ? cfg.content_spec.structure : {}
+  if (!Array.isArray(cfg.content_spec.structure.word_count))
+    cfg.content_spec.structure.word_count = [1200, 2000]
+  cfg.content_spec.deai = cfg.content_spec.deai && typeof cfg.content_spec.deai === 'object'
+    ? cfg.content_spec.deai : {}
+  if (!Number.isFinite(Number(cfg.content_spec.deai.dash_max)) || Number(cfg.content_spec.deai.dash_max) <= 0)
+    cfg.content_spec.deai.dash_max = 3
+  cfg.content_spec.images = cfg.content_spec.images && typeof cfg.content_spec.images === 'object'
+    ? cfg.content_spec.images : {}
+  if (!Number.isFinite(Number(cfg.content_spec.images.min_figs)) || Number(cfg.content_spec.images.min_figs) <= 0)
+    cfg.content_spec.images.min_figs = 1
+  return cfg
+}
 async function loadCfg(ctx) {
   try {
-    const cfg = JSON.parse(await readFile(join(STUDIO, 'config.json'), 'utf8'))
+    const file = join(STUDIO, 'config.json')
+    const cfg = JSON.parse(await readFile(file, 'utf8'))
+    const bad = validateCfg(normalizeCfg(cfg))
+    if (bad.length) {
+      CFG_ERRORS.splice(0, CFG_ERRORS.length, ...bad)
+      ctx.logger.error('[gzh-studio] ' + configErrorMessage(file, bad))
+      return null
+    }
+    CFG_ERRORS.length = 0
     await ensurePython(ctx, cfg)
     return cfg
   } catch (e) {
@@ -128,24 +266,58 @@ async function writeJson(path, data) {
 }
 
 // 独占创建锁文件；陈旧锁（超过 STALE_MS）自动清理一次，防宿主崩溃后死锁。
+function freshLock() {
+  return { pid: process.pid, token: randomUUID(), title: '', at: Date.now() }
+}
+const HELD_LOCKS = new Map()
+// 删除前重读并比对 token：只能删**已解析出同一 token** 的锁。
+// 读不到或解析失败（如对方刚 open('wx') 尚未写完）绝不 unlink，否则会偷删别人的新锁。
+async function deleteLockIfMine(token) {
+  if (!token) return
+  let s
+  try { s = JSON.parse(await readFile(LOCK, 'utf8')) } catch { return }
+  if (s && s.token === token) await unlink(LOCK).catch(() => {})
+}
+// 陈旧锁清理：兼容升级前无 token 的旧锁、以及进程崩溃留下的空/半截锁文件。
+// 仅在文件 mtime 确实超过 STALE_MS 时才删除，避免误删刚 open('wx') 尚未写完的新锁。
+async function deleteStaleLock() {
+  let s = null
+  try { s = JSON.parse(await readFile(LOCK, 'utf8')) } catch { s = null }
+  const st = await stat(LOCK).catch(() => null)
+  const idleMs = st ? Date.now() - st.mtimeMs : Infinity
+  if (!s || !s.token) {
+    if (idleMs > STALE_MS) await unlink(LOCK).catch(() => {})
+    return
+  }
+  if (!Number.isFinite(s.at) || Date.now() - s.at > STALE_MS)
+    await deleteLockIfMine(s.token)
+}
 async function acquireLock(title) {
-  const payload = JSON.stringify({ pid: process.pid, title, at: Date.now() }, null, 2)
+  const mine = { ...freshLock(), title }
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const fh = await open(LOCK, 'wx')
-      try { await fh.writeFile(payload, 'utf8') } finally { await fh.close() }
+      try { await fh.writeFile(JSON.stringify(mine, null, 2), 'utf8') } finally { await fh.close() }
+      HELD_LOCKS.set(title, mine.token)
       return true
     } catch (e) {
       if (e.code !== 'EEXIST') throw e
-      const s = await readJson(LOCK, null)
-      const stale = !s || Date.now() - (s.at || 0) > STALE_MS
-      if (!stale) return false
-      await unlink(LOCK).catch(() => {})
+      await deleteStaleLock().catch(() => {})
+      // 仅当陈旧锁确实被清掉才重试；否则是别人的活锁，直接让出。
+      if (!(await existsLock())) continue
+      return false
     }
   }
   return false
 }
-async function releaseLock() { await unlink(LOCK).catch(() => {}) }
+async function existsLock() {
+  try { await stat(LOCK); return true } catch { return false }
+}
+async function releaseLock(title) {
+  const token = title ? HELD_LOCKS.get(title) : undefined
+  HELD_LOCKS.delete(title)
+  if (token) await deleteLockIfMine(token).catch(() => {})
+}
 
 async function cli(args) {
   try {
@@ -276,28 +448,61 @@ function rssItems(xml, limit) {
   return out
 }
 
+// 采集配置快照与读取：enabled_industries 显式 [] 表示不采集任何行业，不能被 categories 回退覆盖。
+function collectionSnapshot(cfg) {
+  const c = cfg?.topic_scope?.collection
+  return {
+    enabled_industries: Array.isArray(c?.enabled_industries) ? [...c.enabled_industries]
+      : Array.isArray(cfg?.topic_scope?.categories) ? [...cfg.topic_scope.categories] : [],
+    include_keywords: Array.isArray(c?.include_keywords) ? [...c.include_keywords] : [],
+    exclude_keywords: Array.isArray(c?.exclude_keywords) ? [...c.exclude_keywords] : [],
+  }
+}
+function enabledIndustries(cfg) {
+  const c = cfg?.topic_scope?.collection
+  return Array.isArray(c?.enabled_industries) ? c.enabled_industries
+    : Array.isArray(cfg?.topic_scope?.categories) ? cfg.topic_scope.categories : []
+}
+// 原始条目关键词筛选（大小写不敏感包含匹配）：命中任一 include 保留，命中任一 exclude 剔除。
+function matchesCollectionKeywords(item, cfg) {
+  const c = cfg?.topic_scope?.collection || {}
+  const include = Array.isArray(c.include_keywords) ? c.include_keywords : []
+  const exclude = Array.isArray(c.exclude_keywords) ? c.exclude_keywords : []
+  const hay = [item?.title, item?.summary, item?.source].filter(Boolean).join(' ').toLowerCase()
+  const hit = k => { const s = String(k ?? '').trim().toLowerCase(); return !!s && hay.includes(s) }
+  return (!include.length || include.some(hit)) && !exclude.some(hit)
+}
+
 async function fetchSources(ctx, cfg) {
   const sources = cfg.topic_scope.sources || []
   const collected = []
+  const snap = collectionSnapshot(cfg)
+  let keywordFiltered = 0
   for (const src of sources) {
+    if (src.enabled === false) continue
     try {
+      const push = it => {
+        if (matchesCollectionKeywords(it, cfg)) collected.push(it)
+        else keywordFiltered++
+      }
       if (src.type === 'file') {
         const raw = await readFile(src.path, 'utf8')
         for (const line of raw.split(/\r?\n/)) {
           const m = line.trim().match(/^[-*]\s*(.+?)\s*[|｜]\s*(\S+)\s*[|｜]\s*(.*)$/)
-          if (m) collected.push({ title: m[1].trim(), url: m[2].trim(), summary: m[3].trim(), source: src.name })
+          if (m) push({ title: m[1].trim(), url: m[2].trim(), summary: m[3].trim(), source: src.name })
         }
       } else if (src.type === 'rss' || src.type === 'url') {
         const r = await fetch(src.url, { signal: AbortSignal.timeout(src.timeout_ms || 12000) })
         if (!r.ok) throw new Error('HTTP ' + r.status)
         const xml = await r.text()
         for (const it of rssItems(xml, src.limit || 20))
-          collected.push({ ...it, source: src.name })
+          push({ ...it, source: src.name })
       }
     } catch (e) {
       ctx.logger.error('[gzh-studio] 检索源失败 ' + src.name, e.message)
     }
   }
+  ctx.logger.info(`[gzh-studio] 关键词筛选：include=${snap.include_keywords.length} 个，exclude=${snap.exclude_keywords.length} 个，剔除 ${keywordFiltered} 条原始条目，保留 ${collected.length} 条`)
   return collected
 }
 
@@ -310,11 +515,15 @@ function scopePrompt(cfg) {
     '账号定位：' + s.positioning,
     '优先方向：' + s.focus.join('；'),
     '必须排除：' + s.exclude.join('；'),
-    '可选类别：' + s.categories.join('、'),
+    '可选类别：' + enabledIndustries(cfg).join('、'),
+    '只允许输出以上类别，其他行业/类别的条目直接丢弃。',
   ].join('\n')
 }
 
 async function scanOnce(ctx, cfg) {
+  const snap = collectionSnapshot(cfg)
+  const enabled = enabledIndustries(cfg)
+  const enabledSet = new Set(enabled)
   // 内核不可用时直接停手。否则逐条查重全部失败，候选会绕过查重照常产出，用户毫无察觉。
   const probe = await cli(['topics', 'list'])
   if (probe.startsWith('CLI_ERROR')) {
@@ -322,6 +531,7 @@ async function scanOnce(ctx, cfg) {
     ctx.logger.error('[gzh-studio] ' + msg)
     await writeJson(join(STATE, 'candidates.json'), {
       date: localDay(), scanned: 0, deduped: 0, items: [], error: msg,
+      collection: snap,
     })
     return
   }
@@ -331,7 +541,19 @@ async function scanOnce(ctx, cfg) {
     await writeJson(join(STATE, 'candidates.json'), {
       date: localDay(), items: [],
       error: '检索源不可用，未生成候选。检查 config.json 的 topic_scope.sources，或往 inbox 手工投喂素材。',
+      collection: snap,
     })
+    return
+  }
+  // 空 enabled_industries 表示不采集任何行业：直接写空候选，不调用模型也不降级原始条目。
+  if (!enabled.length) {
+    await writeJson(join(STATE, 'candidates.json'), {
+      date: localDay(), scanned: items.length, deduped: 0, items: [],
+      warning: '按采集配置筛选后无符合行业的候选',
+      filtered_industries: { enabled: [], dropped_total: 0, dropped_by_category: {} },
+      collection: snap,
+    })
+    ctx.logger.info('[gzh-studio] 采集配置 enabled_industries 为空，本次不生成候选')
     return
   }
   // 一次进程批量查重（旧实现逐条起 Python，20 条素材约 8s）；失败就停手，不跳过查重。
@@ -343,6 +565,7 @@ async function scanOnce(ctx, cfg) {
     ctx.logger.error('[gzh-studio] ' + msg)
     await writeJson(join(STATE, 'candidates.json'), {
       date: localDay(), scanned: items.length, deduped: 0, items: [], error: msg,
+      collection: snap,
     })
     return
   }
@@ -357,21 +580,62 @@ async function scanOnce(ctx, cfg) {
   let picked = []
   let rejected = 0
   let warning = ''
+  let llmFailed = false
+  let filteredIndustries = { enabled: [...enabled], dropped_total: 0, dropped_by_category: {} }
   try {
     const res = await askJson(ctx, cfg, system, user, 2500, '候选筛选', 'items', { items: [] })
     warning = res.note
     const rawPicked = (res.data?.items || []).filter(x => x.title && x.source_url)
     const valid = rawPicked.filter(x => allowed.has(x.source_url))
     rejected = rawPicked.length - valid.length
-    picked = valid.slice(0, n)
+    // 行业白名单是确定性硬约束：在 picked 切片前丢弃不在白名单、类别未知或为空的候选。
+    const byCategory = {}
+    const scoped = valid.filter(x => {
+      const cat = typeof x?.category === 'string' ? x.category.trim() : ''
+      if (cat && enabledSet.has(cat)) return true
+      const key = cat || '未分类'
+      byCategory[key] = (byCategory[key] || 0) + 1
+      return false
+    })
+    filteredIndustries = { enabled: [...enabled], dropped_total: valid.length - scoped.length, dropped_by_category: byCategory }
+    if (filteredIndustries.dropped_total)
+      ctx.logger.info(`[gzh-studio] 按采集配置剔除 ${filteredIndustries.dropped_total} 条不符合行业白名单的候选：${JSON.stringify(byCategory)}`)
+    picked = scoped.slice(0, n)
     if (rejected) ctx.logger.error(`[gzh-studio] 丢弃 ${rejected} 条信源不在检索结果中的候选（禁止模型编造出处）`)
   } catch (e) {
+    llmFailed = true
     warning = '模型筛选失败：' + e.message
     ctx.logger.error('[gzh-studio] ' + warning)
+  }
+  // 行业筛选后为空时绝不降级展示原始条目：原始素材没有可靠类别，会绕过行业采集配置。
+  if (!picked.length && !llmFailed) {
+    await writeJson(join(STATE, 'candidates.json'), {
+      date: localDay(), scanned: items.length, deduped: deduped.length, items: [],
+      rejected_sources: rejected,
+      warning: '按采集配置筛选后无符合行业的候选',
+      filtered_industries: filteredIndustries, collection: snap,
+    })
+    ctx.logger.info('[gzh-studio] 按采集配置筛选后无符合行业的候选，本次不生成候选')
+    return
+  }
+  // 模型/宿主 LLM 不可用时不让当天素材变空：展示查重后的原始条目标题与真实链接，
+  // 明确标注为「未经角度筛选」，等模型恢复后可再次采集覆盖。
+  if (!picked.length && deduped.length) {
+    picked = deduped.slice(0, n).map(x => ({
+      title: x.title,
+      angle: '原始检索条目，待人工或模型筛选切入角度',
+      category: '未分类',
+      reason: '来自已配置的检索信源，已通过批量查重',
+      source_url: x.url,
+      source: x.source,
+      fallback: true,
+    }))
+    warning = (warning ? warning + '；' : '') + '已降级展示 ' + picked.length + ' 条查重后的原始素材（未完成模型角度筛选）；行业筛选未完成'
   }
   await writeJson(join(STATE, 'candidates.json'), {
     date: localDay(),
     scanned: items.length, deduped: deduped.length, items: picked, rejected_sources: rejected,
+    filtered_industries: filteredIndustries, collection: snap,
     ...(warning ? { warning } : {}),
   })
   ctx.logger.info(`[gzh-studio] 每日检索完成：原始 ${items.length} 条，查重后 ${deduped.length} 条，候选 ${picked.length} 条`)
@@ -718,9 +982,16 @@ async function maybeDeliver(ctx, cfg, force = false) {
     return { skipped: '候选不是今日的，等下一次自动扫描' }
   const text = deliveryText(cand)
   try {
+    // 送达前再读一次计数：另一个并发 tick 若刚送达并写盘，本次立即让步，避免刷屏。
+    if (!force) {
+      const fresh = await readJson(DELIVERY_STATE, {})
+      if (fresh.date === today && (fresh.count || 0) >= (d.max_per_day || 1))
+        return { skipped: '今日额度刚被另一次送达占用' }
+    }
     const r = await pushToSession(ctx, cfg, text)
+    const after = force ? st : await readJson(DELIVERY_STATE, st)
     await writeJson(DELIVERY_STATE, {
-      date: today, count: st.date === today ? (st.count || 0) + 1 : 1,
+      date: today, count: after.date === today ? (after.count || 0) + 1 : 1,
       last_at: now.toISOString(), last_channel: r.channel, session_id: r.session_id,
       candidates: cand.items.length, reason: force ? '手动 /gzh-push' : '定时自动送达', last_error: '',
     })
@@ -1123,10 +1394,8 @@ export function apply(ctx) {
     return writeJson(join(STATE, 'pipeline.json'), s)
   }).catch(() => {})
 
-  // 宿主重启后，上个进程留下的锁必然失效（单机单实例假设），启动时清掉避免白等 30 分钟。
-  readJson(LOCK, null).then(s => {
-    if (s && s.pid !== process.pid) return unlink(LOCK).catch(() => {})
-  }).catch(() => {})
+  // 宿主重启后清掉过期锁（含旧版无 token / 半截锁文件）；只按 TTL 判断，不按 pid。
+  deleteStaleLock().catch(() => {})
 
   const intervalH = Number(process.env.GZH_SCAN_INTERVAL_HOURS) || 24
   const dueMs = intervalH * 3_600_000
@@ -1171,17 +1440,39 @@ export function apply(ctx) {
 
   ctx.effect(() => {
     const startup = process.env.GZH_SCAN_ON_STARTUP !== '0'
-    const first = startup ? setTimeout(() => {
+    const stopFirst = startup ? scheduleTimeout(ctx, () => {
       checkScan().catch(e => ctx.logger.error('[gzh-studio] 启动补扫异常', e.message))
     }, 5_000) : null
-    const timer = ctx.setInterval(() => {
+    const stopTimer = scheduleInterval(ctx, () => {
       checkScan().catch(e => ctx.logger.error('[gzh-studio] 定时检查异常', e.message))
     }, 60 * 60_000)
     return () => {
-      if (first) clearTimeout(first)
-      if (typeof timer === 'function') timer()
-      else clearInterval(timer)
+      if (stopFirst) stopFirst()
+      stopTimer()
     }
+  })
+
+  // 供 gzh-console 调用的真实素材采集入口：与定时扫描共用同一实现，不重复抓源/查重/筛选。
+  ctx.provide('gzh.scan', {
+    scan: (force = true) => checkScan(force),
+    scanNow: async () => {
+      if (scanning) return { ran: false, reason: '扫描进行中' }
+      scanning = true
+      try {
+        const cfg = await loadCfg(ctx)
+        if (!cfg) throw new Error('配置读取失败，无法采集素材')
+        await scanOnce(ctx, cfg)
+        await markScanned()
+        return { ran: true, candidates: await readJson(join(STATE, 'candidates.json'), null) }
+      } finally {
+        scanning = false
+      }
+    },
+    sources: () => loadCfg(ctx).then(c => c?.topic_scope?.sources || []),
+    status: async () => ({
+      last_scan: await readJson(join(STATE, 'last_scan.json'), null),
+      candidates: await readJson(join(STATE, 'candidates.json'), null),
+    }),
   })
 
   // 查看候选清单
@@ -1282,7 +1573,7 @@ export function apply(ctx) {
           if (cfg.progress?.notify_on_finish !== false)
             await deliverResult(ctx, cfg, { pass: false, error: e.message, finished_at: new Date().toISOString() })
         } catch (e2) { ctx.logger.error('[gzh-studio] 失败通知异常', e2.message) }
-      }).finally(() => { ACTIVE_PROGRESS = null; releaseLock() })
+      }).finally(async () => { ACTIVE_PROGRESS = null; await releaseLock(pick.title) })
       return ok(`已选中「${pick.title}」，全自动生产已启动。\n` +
         (reporter ? '处理过程会在这条对话里实时刷新，完成后直接给出成品路径，不用再敲命令查。'
           : '当前宿主没有会话服务，进度仍写 state/pipeline.json，敲 /gzh-status 查。') + '\n' +
@@ -1384,7 +1675,7 @@ export function apply(ctx) {
       await recordSession(invocation)
       const cfg = await loadCfg(ctx)
       if (!cfg) return err('配置读取失败：' + join(STUDIO, 'config.json'))
-      const qs = gateQuestions(cfg)
+      const qsNow = gateQuestions(cfg)
       const p = await readJson(join(STATE, 'pipeline.json'), null)
       if (!p?.result) return err('还没有成品，先 /gzh-pick <编号> 跑一次。')
       const r = p.result
@@ -1393,15 +1684,20 @@ export function apply(ctx) {
       const g = saved?.finished_at === r.finished_at ? saved : {
         finished_at: r.finished_at, title: r.title, output: r.output,
         status: r.reader_gate?.status || (gateEnabled(cfg) ? 'pending' : 'disabled'),
-        questions: r.reader_gate?.questions?.length === 4 ? r.reader_gate.questions : qs,
+        questions: r.reader_gate?.questions?.length === 4 ? r.reader_gate.questions : qsNow,
         answers: {}, updated_at: r.finished_at,
       }
+      // 一旦成品绑定了当时的问题表，答案映射与保存一律以快照为准，避免用户中途改配置造成答案错位。
+      const qs = g.questions?.length === 4 ? g.questions : qsNow
       const raw = (invocation.rawInput || '').trim()
-      if (!raw) return ok(gateCard(g, r))
+      if (!raw) {
+        const head = gateEnabled(cfg) ? '' : '⚠ 门禁已在配置中关闭（config.reader_gate.enabled=false）；0 违规不代表内容合格，建议重新开启。\n\n'
+        return ok(head + gateCard(g, r))
+      }
       const parts = raw.split(/[|｜\n]+/).map(x => x.trim()).filter(Boolean)
       if (parts.length !== 4)
         return err(`需要 4 个答案，用 | 分隔（收到 ${parts.length} 个）。格式：/gzh-gate 答1|答2|答3|答4\n` +
-          qs.map((q, i) => `  ${i + 1}｜${q}`).join('\n'))
+          qsNow.map((q, i) => `  ${i + 1}｜${q}`).join('\n'))
       if (parts.some(x => x.length < 2))
         return err('每问至少写两个字，别用「ok」「1」糊弄；这四问是发布前最后一道人工确认。')
       if (parts.some(x => /^(通过|放行|ok|yes)$/i.test(x)))

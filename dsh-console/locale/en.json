@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "GZH workflow console",
+    "description": "Automates gzh-studio workflows and manages candidates, runs, tasks and configuration through a local web console.",
+    "detail": "docs/DETAIL.md"
+  }
+}

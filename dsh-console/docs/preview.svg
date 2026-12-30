@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="360" viewBox="0 0 720 360">
+  <rect width="720" height="360" rx="18" fill="#0f1420"/>
+  <rect x="0" y="0" width="720" height="52" rx="18" fill="#182031"/>
+  <circle cx="30" cy="26" r="8" fill="#4da3ff"/>
+  <text x="50" y="32" fill="#e7ecf5" font-family="sans-serif" font-size="16" font-weight="600">gzh 自动化控制台</text>
+  <rect x="20" y="70" width="160" height="80" rx="10" fill="#182031" stroke="#2b3a55"/>
+  <text x="36" y="96" fill="#97a6c0" font-family="sans-serif" font-size="12">今日素材候选</text>
+  <text x="36" y="130" fill="#e7ecf5" font-family="sans-serif" font-size="26" font-weight="600">6</text>
+  <rect x="192" y="70" width="160" height="80" rx="10" fill="#182031" stroke="#2b3a55"/>
+  <text x="208" y="96" fill="#97a6c0" font-family="sans-serif" font-size="12">开放待办</text>
+  <text x="208" y="130" fill="#e7ecf5" font-family="sans-serif" font-size="26" font-weight="600">2</text>
+  <rect x="364" y="70" width="160" height="80" rx="10" fill="#182031" stroke="#2b3a55"/>
+  <text x="380" y="96" fill="#97a6c0" font-family="sans-serif" font-size="12">插件状态</text>
+  <text x="380" y="130" fill="#3ecf8e" font-family="sans-serif" font-size="20" font-weight="600">已激活</text>
+  <rect x="536" y="70" width="164" height="80" rx="10" fill="#182031" stroke="#2b3a55"/>
+  <text x="552" y="96" fill="#97a6c0" font-family="sans-serif" font-size="12">今日送达</text>
+  <text x="552" y="130" fill="#e7ecf5" font-family="sans-serif" font-size="26" font-weight="600">1 次</text>
+  <rect x="20" y="166" width="680" height="174" rx="10" fill="#182031" stroke="#2b3a55"/>
+  <text x="36" y="194" fill="#e7ecf5" font-family="sans-serif" font-size="14" font-weight="600">每日素材 · 工作流与按天归档</text>
+  <rect x="36" y="208" width="648" height="34" rx="6" fill="#202b40"/>
+  <text x="50" y="230" fill="#3ecf8e" font-family="sans-serif" font-size="12">● 启用</text>
+  <text x="120" y="230" fill="#e7ecf5" font-family="sans-serif" font-size="12">每日写作素材采集（RSS／投喂 → 查重 → 按天归档）</text>
+  <rect x="36" y="250" width="648" height="34" rx="6" fill="#202b40"/>
+  <text x="50" y="272" fill="#4da3ff" font-family="sans-serif" font-size="12">● 启用</text>
+  <text x="120" y="272" fill="#e7ecf5" font-family="sans-serif" font-size="12">每日选题池整理（本地候选与写作待办）</text>
+  <rect x="36" y="292" width="648" height="34" rx="6" fill="#202b40"/>
+  <text x="50" y="314" fill="#4da3ff" font-family="sans-serif" font-size="12">▶ 手动</text>
+  <text x="120" y="314" fill="#e7ecf5" font-family="sans-serif" font-size="12">立即采集 / 查看任意一天保存的素材记录</text>
+</svg>

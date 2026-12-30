@@ -3,7 +3,7 @@
   "note": "示例骨架。voice / stance / rules 等账号专属字段请自行填写，不要把别人的规则文件当通用配置。",
   "paths": {
     "workspace": "./workspace",
-    "pipeline": "./studio/state/pipeline.json",
+    "pipeline": "./state/pipeline.json",
     "engine": "./gzh-agent",
     "python": "python",
     "edge": "msedge"
@@ -12,14 +12,25 @@
     "account": "<YOUR_ACCOUNT>",
     "positioning": "<YOUR_POSITIONING>",
     "sources": [
-      "<YOUR_RSS_FEED>"
+      {
+        "name": "本地投喂",
+        "type": "file",
+        "path": "./inbox.md",
+        "note": "每行格式：- 标题 | 链接 | 摘要"
+      }
     ],
     "categories": [
       "AI工具"
     ],
     "candidates_per_run": 6,
     "dedup_days": 7,
-    "require_source_url": true
+    "require_source_url": true,
+    "focus": [
+      "这里写账号关注的选题方向，至少一条"
+    ],
+    "exclude": [
+      "营销号 / 纯广告 / SEO 软文"
+    ]
   },
   "llm": {
     "provider": "host",
@@ -36,6 +47,77 @@
       "img_embed": "base64",
       "cover": "3:2",
       "infographic_ratio": "3:2"
+    },
+    "structure": {
+      "word_count": [
+        3000,
+        5500
+      ],
+      "sections": [
+        "开篇钩子",
+        "3-6 个小节",
+        "可复用方法论",
+        "判断",
+        "下一篇/尾部",
+        "信源列表"
+      ],
+      "action_column_name": "给你可直接照做的下一步顺序",
+      "action_column_ban": [
+        "清单",
+        "总结",
+        "要点"
+      ],
+      "series_link_words": [
+        "上一篇",
+        "本篇",
+        "下一篇"
+      ],
+      "series_link_ban": [
+        "待定",
+        "未写",
+        "TODO"
+      ]
+    },
+    "deai": {
+      "dash_max": 3,
+      "bold_max": 8,
+      "avoid": [
+        "不是A而是B式堆砌",
+        "每段结尾都放金句"
+      ],
+      "absolutes_ban": [
+        "从来没有",
+        "绝对",
+        "必然"
+      ],
+      "absolutes_soften_to": [
+        "大部分",
+        "通常",
+        "往往"
+      ]
+    },
+    "facts": {
+      "rule": "每段数字/事件/引述要有信源；核查不通过不要静默改写事实",
+      "forbid": [
+        "不同口径数字做差值",
+        "把推演写成亲历"
+      ]
+    },
+    "images": {
+      "min_figs": 2,
+      "max_figs": 4,
+      "cover_credits": "0（本地图库）",
+      "infographic_credits": "0（本地渲染）",
+      "video": "不做",
+      "match_rule": "信息图用正文要点本地 HTML→Edge 渲染；封面从本地图库按类别匹配",
+      "local_library_dirs": [
+        "./配图"
+      ],
+      "category_keywords": {},
+      "image_api": {
+        "enabled": false,
+        "note": "默认关闭；启用需自备外部接口，凭据不要写进本文件"
+      }
     }
   },
   "delivery": {

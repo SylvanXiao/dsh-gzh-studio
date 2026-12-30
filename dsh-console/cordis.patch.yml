@@ -1,0 +1,5 @@
+# gzh-console 插件行：与 gzh-agent / gzh-studio 并存，读同一 GZH_STUDIO_HOME 数据。
+- insert:
+    - id: gzh-console
+      name: gzh-console
+      config: {}
